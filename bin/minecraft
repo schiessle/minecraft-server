@@ -1,0 +1,255 @@
+#!/bin/bash
+
+set -e
+
+cd /home/minecraft || exit 1
+
+show_help() {
+    echo "Minecraft server administration"
+    echo
+    echo "Usage:"
+    echo "  minecraft <command>"
+    echo
+    echo "Commands:"
+    echo "  start       Start the Minecraft server"
+    echo "  stop        Stop the Minecraft server"
+    echo "  restart     Restart the Minecraft server"
+    echo "  update      Check for and install updates"
+    echo "  backup      Create a backup (keep last 3)"
+    echo "  logs        Show the last 200 lines of logs"
+    echo "  console     Attach to the Minecraft server console"
+    echo "  status      Show the container status"
+    echo "  players     Show currently online players"
+    echo "  help        Show this help"
+    echo
+}
+
+update_plugin() {
+    local name="$1"
+    local url="$2"
+    local target="$3"
+    local tmp
+
+    if [ ! -f "$target" ]; then
+        echo "Skipping $name: plugin not installed at $target"
+        return 0
+    fi
+
+    tmp=$(mktemp)
+
+    echo "Checking $name..."
+
+    if ! curl --fail --location --silent --show-error \
+        "$url" -o "$tmp"; then
+        echo "ERROR: Download failed for $name"
+        rm -f "$tmp"
+        return 1
+    fi
+
+    if [ ! -s "$tmp" ]; then
+        echo "ERROR: Downloaded file for $name is empty"
+        rm -f "$tmp"
+        return 1
+    fi
+
+    if cmp -s "$target" "$tmp"; then
+        echo "$name is already up to date."
+        rm -f "$tmp"
+        return 0
+    fi
+
+    mkdir -p /home/minecraft/backups/plugins
+    local backup
+    backup="/home/minecraft/backups/plugins/$(basename "$target").$(date '+%Y-%m-%d_%H-%M-%S').bak"
+
+    cp -p "$target" "$backup"
+    chmod --reference="$target" "$tmp"
+    chown --reference="$target" "$tmp"
+    mv -f "$tmp" "$target"
+
+    echo "Updated $name."
+    echo "Previous version backed up to: $backup"
+}
+
+
+case "$1" in
+
+    start)
+        docker compose up -d
+        ;;
+
+    stop)
+        docker compose stop
+        ;;
+
+    restart)
+        docker compose restart
+        ;;
+
+    update)
+        echo "Checking for Docker image updates..."
+
+        BEFORE=$(docker image inspect itzg/minecraft-server:latest \
+            --format '{{.Id}}' 2>/dev/null || true)
+
+        docker compose pull
+
+        AFTER=$(docker image inspect itzg/minecraft-server:latest \
+            --format '{{.Id}}' 2>/dev/null || true)
+
+        if [ "$BEFORE" = "$AFTER" ]; then
+            echo "No Docker image update available."
+        else
+            echo "New Docker image downloaded."
+        fi
+
+        echo
+        echo "Stopping Minecraft server for plugin updates..."
+
+        # Stop the server first, then download the latest plugins.
+        # update_plugin only replaces a JAR if the download differs.
+        docker compose stop minecraft
+
+        restart_on_exit() {
+            docker compose up -d
+        }
+        trap restart_on_exit EXIT
+
+        update_plugin \
+            "Geyser-Spigot" \
+            "https://download.geysermc.org/v2/projects/geyser/versions/latest/builds/latest/downloads/spigot" \
+            "/home/minecraft/data/plugins/Geyser-Spigot.jar"
+
+        update_plugin \
+            "Floodgate" \
+            "https://download.geysermc.org/v2/projects/floodgate/versions/latest/builds/latest/downloads/spigot" \
+            "/home/minecraft/data/plugins/floodgate-spigot.jar"
+
+        echo
+        echo "Updating Paper server..."
+
+        FORCE_REDOWNLOAD=true docker compose up -d --force-recreate
+
+        # The server has been started explicitly; clear the EXIT trap.
+        trap - EXIT
+
+        echo
+        echo "Update process completed."
+        ;;
+    
+    backup)
+        mkdir -p /home/minecraft/backups
+
+        TIMESTAMP=$(date '+%Y-%m-%d_%H-%M-%S')
+        BACKUP="/home/minecraft/backups/minecraft_${TIMESTAMP}.tar.zst"
+
+        echo "Creating backup:"
+        echo "  $BACKUP"
+        echo
+
+        # Always attempt to restart Minecraft when this section exits.
+        restart_minecraft() {
+            echo
+            echo "Starting Minecraft server..."
+            docker compose up -d
+        }
+
+        trap restart_minecraft EXIT
+
+        echo "Stopping Minecraft server..."
+        docker compose stop
+
+        # Verify that Minecraft really stopped.
+        if docker inspect -f '{{.State.Running}}' minecraft 2>/dev/null | grep -q true; then
+            echo
+            echo "ERROR: Minecraft server is still running."
+            echo "Backup aborted."
+            exit 1
+        fi
+
+        echo "Creating archive..."
+
+        tar \
+            --zstd \
+            -cf "$BACKUP" \
+            -C /home/minecraft/data \
+            .
+
+        echo
+        echo "Backup completed successfully."
+
+        # ------------------------------------------------------------
+        # Keep only the three newest backups
+        # ------------------------------------------------------------
+
+        echo
+        echo "Cleaning up old backups..."
+
+        mapfile -t BACKUPS < <(
+            find /home/minecraft/backups \
+                -maxdepth 1 \
+                -type f \
+                -name 'minecraft_*.tar.zst' \
+                -printf '%T@ %p\n' \
+                | sort -nr
+        )
+
+        if [ "${#BACKUPS[@]}" -gt 3 ]; then
+            for ((i=3; i<${#BACKUPS[@]}; i++)); do
+                OLD_BACKUP="${BACKUPS[$i]#* }"
+
+                echo "Deleting old backup:"
+                echo "  $OLD_BACKUP"
+
+                rm -f -- "$OLD_BACKUP"
+            done
+        else
+            echo "Only ${#BACKUPS[@]} backup(s) found. Nothing to delete."
+        fi
+
+        echo
+        echo "Current backups:"
+
+        find /home/minecraft/backups \
+            -maxdepth 1 \
+            -type f \
+            -name 'minecraft_*.tar.zst' \
+            -printf '%TY-%Tm-%Td %TH:%TM  %p\n' \
+            | sort -r
+
+        # Minecraft is restarted automatically by the EXIT trap.
+        ;;
+
+    logs)
+        docker compose logs --tail=200 -f minecraft
+        ;;
+
+    console)
+	docker attach minecraft
+	;;
+
+    status)
+        docker compose ps
+        ;;
+
+    players)
+        if ! docker inspect -f '{{.State.Running}}' minecraft 2>/dev/null | grep -q true; then
+            echo "Minecraft server is not running."
+            exit 1
+        fi
+
+        docker exec minecraft rcon-cli list
+        ;;
+
+    help|"")
+        show_help
+        ;;
+
+    *)
+        echo "Unknown command: $1"
+        echo
+        show_help
+        exit 1
+        ;;
+
+esac

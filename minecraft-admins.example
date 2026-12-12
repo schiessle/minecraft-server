@@ -1,0 +1,4 @@
+# One Linux user name per line. These users can manage the server
+# with the "minecraft" command.
+alice
+bob

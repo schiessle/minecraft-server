@@ -1,0 +1,171 @@
+#!/bin/bash
+
+cd /home/minecraft || exit 0
+
+# -------------------------------------------------------------------
+# Colors
+# -------------------------------------------------------------------
+
+RESET='\033[0m'
+BOLD='\033[1m'
+DIM='\033[2m'
+
+GREEN='\033[32m'
+RED='\033[31m'
+YELLOW='\033[33m'
+CYAN='\033[36m'
+WHITE='\033[97m'
+
+# -------------------------------------------------------------------
+# Defaults
+# -------------------------------------------------------------------
+
+STATUS="${RED}○ STOPPED${RESET}"
+PLAYERS="-"
+PLAYER_NAMES="-"
+VERSION="-"
+UPTIME="-"
+MAX_PLAYERS="-"
+
+# -------------------------------------------------------------------
+# Check container
+# -------------------------------------------------------------------
+
+CONTAINER_ID=$(docker compose ps -q minecraft 2>/dev/null)
+
+if [ -n "$CONTAINER_ID" ]; then
+
+    RUNNING=$(docker inspect -f '{{.State.Running}}' minecraft 2>/dev/null)
+
+    if [ "$RUNNING" = "true" ]; then
+
+        STATUS="${GREEN}● RUNNING${RESET}"
+
+        # -----------------------------------------------------------
+        # Determine maximum players from whitelist.json
+        # -----------------------------------------------------------
+
+        WHITELIST_FILE="/home/minecraft/data/whitelist.json"
+
+        if [ -f "$WHITELIST_FILE" ]; then
+
+            if command -v jq >/dev/null 2>&1; then
+                MAX_PLAYERS=$(jq 'length' "$WHITELIST_FILE" 2>/dev/null || true)
+            else
+                # Fallback if jq is not installed
+                MAX_PLAYERS=$(grep -o '"uuid"' "$WHITELIST_FILE" 2>/dev/null |
+                    wc -l |
+                    tr -d ' ')
+            fi
+
+            [ -z "$MAX_PLAYERS" ] && MAX_PLAYERS="-"
+        fi
+
+        # -----------------------------------------------------------
+        # Minecraft player information
+        # -----------------------------------------------------------
+
+        LIST=$(docker exec minecraft rcon-cli list 2>/dev/null)
+
+        if [[ "$LIST" =~ There\ are\ ([0-9]+)\ of\ a\ max\ of ]]; then
+            CURRENT="${BASH_REMATCH[1]}"
+
+            PLAYERS="${GREEN}${CURRENT}${RESET} / ${MAX_PLAYERS}"
+
+            # Extract player names after the colon
+            if [[ "$LIST" == *:* ]]; then
+                PLAYER_NAMES="${LIST#*: }"
+            fi
+        fi
+
+        # -----------------------------------------------------------
+        # Minecraft / Paper version
+        # -----------------------------------------------------------
+
+        VERSION_OUTPUT=$(docker exec minecraft rcon-cli version 2>/dev/null)
+
+        VERSION=$(echo "$VERSION_OUTPUT" |
+            grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' |
+            head -1)
+
+        [ -z "$VERSION" ] && VERSION="-"
+
+        # -----------------------------------------------------------
+        # Uptime
+        # -----------------------------------------------------------
+
+        STARTED=$(docker inspect -f '{{.State.StartedAt}}' minecraft 2>/dev/null)
+
+        if [ -n "$STARTED" ]; then
+            STARTED_EPOCH=$(date -d "$STARTED" +%s 2>/dev/null)
+            NOW_EPOCH=$(date +%s)
+
+            if [ -n "$STARTED_EPOCH" ]; then
+                SECONDS_UP=$((NOW_EPOCH - STARTED_EPOCH))
+
+                DAYS=$((SECONDS_UP / 86400))
+                HOURS=$(((SECONDS_UP % 86400) / 3600))
+                MINUTES=$(((SECONDS_UP % 3600) / 60))
+
+                if [ "$DAYS" -gt 0 ]; then
+                    UPTIME="${DAYS}d ${HOURS}h ${MINUTES}m"
+                elif [ "$HOURS" -gt 0 ]; then
+                    UPTIME="${HOURS}h ${MINUTES}m"
+                else
+                    UPTIME="${MINUTES}m"
+                fi
+            fi
+        fi
+    fi
+fi
+
+# -------------------------------------------------------------------
+# Disk usage
+# -------------------------------------------------------------------
+
+DISK=$(df -h /home/minecraft 2>/dev/null | awk 'NR==2 {print $5}')
+
+if [ -n "$DISK" ]; then
+    DISK="${CYAN}${DISK}${RESET}"
+else
+    DISK="-"
+fi
+
+# -------------------------------------------------------------------
+# Output
+# -------------------------------------------------------------------
+
+echo
+echo -e "${CYAN}${BOLD}╔════════════════════════════════════════════════════════════╗${RESET}"
+echo -e "${CYAN}${BOLD}║                    🎮 Minecraft Server                     ║${RESET}"
+echo -e "${CYAN}${BOLD}╚════════════════════════════════════════════════════════════╝${RESET}"
+echo
+
+echo -e "  ${BOLD}Server:${RESET}     $STATUS"
+echo -e "  ${BOLD}Players:${RESET}    $PLAYERS"
+
+if [ "$PLAYER_NAMES" != "-" ]; then
+    echo -e "  ${BOLD}Online:${RESET}     ${WHITE}${PLAYER_NAMES}${RESET}"
+fi
+
+echo -e "  ${BOLD}Version:${RESET}    ${CYAN}${VERSION}${RESET}"
+echo -e "  ${BOLD}Uptime:${RESET}     ${UPTIME}"
+echo -e "  ${BOLD}Disk:${RESET}       $DISK"
+
+echo
+echo -e "  ${BOLD}Management:${RESET}"
+echo -e "    ${CYAN}minecraft start${RESET}       Start the server"
+echo -e "    ${CYAN}minecraft stop${RESET}        Stop the server"
+echo -e "    ${CYAN}minecraft restart${RESET}     Restart the server"
+echo -e "    ${CYAN}minecraft update${RESET}      Update the server"
+echo -e "    ${CYAN}minecraft backup${RESET}      Create a backup"
+echo -e "    ${CYAN}minecraft logs${RESET}        Show server logs"
+echo -e "    ${CYAN}minecraft console${RESET}     Attach to the Minecraft server console"
+echo -e "    ${CYAN}minecraft status${RESET}      Show server status"
+echo -e "    ${CYAN}minecraft players${RESET}     Show currently online players"
+echo -e "    ${CYAN}minecraft help${RESET}        Show help"
+
+echo
+echo -e "  ${BOLD}Documentation:${RESET}"
+echo -e "    ${CYAN}https://docker-minecraft-server.readthedocs.io/en/latest/${RESET}"
+echo

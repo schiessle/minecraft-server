@@ -1,0 +1,220 @@
+#!/bin/bash
+
+set -euo pipefail
+
+cd /home/minecraft
+
+LOG_PREFIX="[minecraft-nightly]"
+
+log() {
+    echo "$(date '+%Y-%m-%d %H:%M:%S') $LOG_PREFIX $*"
+}
+
+log "Starting nightly update check."
+
+# ------------------------------------------------------------
+# 1. Make sure the container exists and is running
+# ------------------------------------------------------------
+
+if ! docker inspect minecraft >/dev/null 2>&1; then
+    log "Minecraft container does not exist."
+    log "Starting it."
+
+    docker compose up -d
+    exit 0
+fi
+
+if ! docker inspect -f '{{.State.Running}}' minecraft 2>/dev/null | grep -q true; then
+    log "Minecraft container is not running."
+    log "Nothing to update."
+    exit 0
+fi
+
+# ------------------------------------------------------------
+# 2. Check currently online players
+# ------------------------------------------------------------
+
+PLAYER_LIST=$(docker exec minecraft rcon-cli list 2>/dev/null || true)
+
+if [ -z "$PLAYER_LIST" ]; then
+    log "Unable to query the Minecraft server."
+    log "Skipping update for safety."
+    exit 1
+fi
+
+log "Server reports: $PLAYER_LIST"
+
+# Extract the number after "There are X of"
+ONLINE=$(echo "$PLAYER_LIST" | sed -nE 's/.*There are ([0-9]+) of.*/\1/p')
+
+if [ -z "$ONLINE" ]; then
+    log "Could not determine player count."
+    log "Skipping update for safety."
+    exit 1
+fi
+
+if [ "$ONLINE" -gt 0 ]; then
+    log "$ONLINE player(s) currently online."
+    log "Skipping update."
+    exit 0
+fi
+
+log "Nobody is online."
+
+# ------------------------------------------------------------
+# 3. Check Docker image
+# ------------------------------------------------------------
+
+BEFORE=$(docker image inspect itzg/minecraft-server:latest \
+    --format '{{.Id}}' 2>/dev/null || true)
+
+log "Checking for a new Docker image..."
+
+docker compose pull
+
+AFTER=$(docker image inspect itzg/minecraft-server:latest \
+    --format '{{.Id}}' 2>/dev/null || true)
+
+IMAGE_CHANGED=false
+
+if [ "$BEFORE" != "$AFTER" ]; then
+    IMAGE_CHANGED=true
+    log "New Docker image available."
+else
+    log "Docker image is already up to date."
+fi
+
+# ------------------------------------------------------------
+# 4. Stop the server
+#
+# Nobody is online and the container is recreated at the end
+# anyway, so stop it now. Plugins are downloaded and the backup
+# is created while the server is stopped.
+# ------------------------------------------------------------
+
+PLUGIN_DIR="/home/minecraft/data/plugins"
+PLUGIN_TMP=$(mktemp -d)
+
+# Make sure the server comes back up if anything below fails.
+trap 'rm -rf "$PLUGIN_TMP"; log "Restarting Minecraft server after error."; docker compose up -d' EXIT
+
+log "Stopping Minecraft server."
+
+docker compose stop minecraft
+
+# ------------------------------------------------------------
+# 5. Check plugins (Geyser / Floodgate)
+# ------------------------------------------------------------
+
+# Each entry: "<name>|<downloaded file>|<target file>"
+PLUGIN_UPDATES=()
+
+check_plugin() {
+    local name="$1"
+    local url="$2"
+    local target="$3"
+    local tmp
+    tmp="$PLUGIN_TMP/$(basename "$target")"
+
+    if [ ! -f "$target" ]; then
+        log "Skipping $name: plugin not installed at $target"
+        return 0
+    fi
+
+    log "Checking $name..."
+
+    if ! curl --fail --location --silent --show-error "$url" -o "$tmp"; then
+        log "ERROR: Download failed for $name. Skipping."
+        rm -f "$tmp"
+        return 0
+    fi
+
+    if [ ! -s "$tmp" ]; then
+        log "ERROR: Downloaded file for $name is empty. Skipping."
+        rm -f "$tmp"
+        return 0
+    fi
+
+    if cmp -s "$target" "$tmp"; then
+        log "$name is already up to date."
+        rm -f "$tmp"
+        return 0
+    fi
+
+    log "New version of $name available."
+    PLUGIN_UPDATES+=("$name|$tmp|$target")
+}
+
+check_plugin \
+    "Geyser-Spigot" \
+    "https://download.geysermc.org/v2/projects/geyser/versions/latest/builds/latest/downloads/spigot" \
+    "$PLUGIN_DIR/Geyser-Spigot.jar"
+
+check_plugin \
+    "Floodgate" \
+    "https://download.geysermc.org/v2/projects/floodgate/versions/latest/builds/latest/downloads/spigot" \
+    "$PLUGIN_DIR/floodgate-spigot.jar"
+
+# ------------------------------------------------------------
+# 6. Backup if anything will be updated
+# ------------------------------------------------------------
+
+if [ "$IMAGE_CHANGED" = true ] || [ "${#PLUGIN_UPDATES[@]}" -gt 0 ]; then
+
+    log "Creating backup before update."
+
+    mkdir -p /home/minecraft/backups
+
+    TIMESTAMP=$(date '+%Y-%m-%d_%H-%M-%S')
+    BACKUP="/home/minecraft/backups/minecraft_${TIMESTAMP}.tar.zst"
+
+    tar \
+        --zstd \
+        -cf "$BACKUP" \
+        -C /home/minecraft/data \
+        .
+
+    log "Backup created: $BACKUP"
+fi
+
+# ------------------------------------------------------------
+# 7. Install plugin updates
+# ------------------------------------------------------------
+
+if [ "${#PLUGIN_UPDATES[@]}" -gt 0 ]; then
+
+    mkdir -p /home/minecraft/backups/plugins
+
+    for entry in "${PLUGIN_UPDATES[@]}"; do
+        IFS='|' read -r name tmp target <<< "$entry"
+
+        plugin_backup="/home/minecraft/backups/plugins/$(basename "$target").$(date '+%Y-%m-%d_%H-%M-%S').bak"
+
+        cp -p "$target" "$plugin_backup"
+        chmod --reference="$target" "$tmp"
+        mv -f "$tmp" "$target"
+
+        log "Updated $name. Previous version backed up to: $plugin_backup"
+    done
+fi
+
+# ------------------------------------------------------------
+# 8. Recreate the container
+#
+# With a new image the container is simply recreated.
+# Otherwise recreate with FORCE_REDOWNLOAD so the itzg image
+# checks Paper for a newer build.
+# ------------------------------------------------------------
+
+if [ "$IMAGE_CHANGED" = true ]; then
+    log "Recreating Minecraft container with the new image."
+    docker compose up -d --force-recreate
+else
+    log "Checking Paper for a newer build."
+    FORCE_REDOWNLOAD=true docker compose up -d --force-recreate
+fi
+
+# The server has been started explicitly; only clean up on exit.
+trap 'rm -rf "$PLUGIN_TMP"' EXIT
+
+log "Nightly update check completed."

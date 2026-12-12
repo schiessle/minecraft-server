@@ -1,0 +1,2 @@
+%minecraft-admin ALL=(minecraft) NOPASSWD: /home/minecraft/.local/bin/minecraft *
+

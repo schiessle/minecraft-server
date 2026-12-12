@@ -1,0 +1,47 @@
+services:
+  minecraft:
+    image: itzg/minecraft-server:latest
+    container_name: minecraft
+    restart: unless-stopped
+
+    ports:
+      # Java Edition 
+      - "25565:25565"
+      # Bedrock Edition / Geyser
+      - "19132:19132/udp"
+      - "19132:19132/tcp"
+
+    environment:
+      EULA: "TRUE"
+      TYPE: "PAPER"
+      VERSION: LATEST
+      ALLOW_FLIGHT: "TRUE"
+
+      # Whitelist is managed in data/whitelist.json (installed by setup.sh)
+      ENABLE_WHITELIST: "TRUE"
+      ENFORCE_WHITELIST: "TRUE"
+
+      ENABLE_QUERY: "true"
+
+      # No RCON_PASSWORD: the image generates a random one and rcon-cli
+      # inside the container uses it automatically. The RCON port is not
+      # published, so RCON is only reachable from inside the container.
+      ENABLE_RCON: "true"
+
+      # Timezone
+      TZ: "Europe/Berlin"
+
+      # Run Minecraft as non-root
+      UID: "1004"
+      GID: "1004"
+
+      # Give Minecraft enough time to save the world
+      STOP_DURATION: "60"
+
+    volumes:
+      - ./data:/data
+
+    stdin_open: true
+    tty: true
+
+    stop_grace_period: 75s
